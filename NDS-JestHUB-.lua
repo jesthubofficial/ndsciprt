@@ -1,10 +1,7 @@
 --[[
-	JestHUB | Natural Disaster Survival  -  v2.6.0
+	JestHUB | Natural Disaster Survival  -  v2.5.2
 	Single file. The UI library is built in (no external library, no LocalLib.lua needed).
 	Not run in Roblox by the author of this file: test in your executor first.
-
-	v2.6.0: Settings > Performance (Low Graphic, Disable 3D Render), lighter Noclip / Part engine / ESP / Home stats,
-	UI animations switch to instant writes while a performance mode is on.
 ]]
 
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -31,7 +28,7 @@ local LocalPlayer = Players.LocalPlayer
 
 local CONFIG = {
 	Name        = "JestHUB",
-	Version     = "2.6.0",
+	Version     = "2.5.2",
 	Game        = "Natural Disaster Survival",
 	Owner       = "jestkidding_",
 	Discord     = "https://discord.com/users/1431237450738700412",
@@ -49,10 +46,6 @@ local CONFIG = {
 
 	MaxPartsTracked = 300,
 	MaxPartSize     = 120,
-
-	-- Shape Parts: more parts may be tracked, but only small ones (largest side in studs) so the outline stays crisp.
-	MaxShapeParts   = 500,
-	ShapePartMaxDim = 10,
 }
 
 local ANIM_ID_PREFIX = "http://www.roblox.com/asset/?id="
@@ -92,15 +85,7 @@ local function create(className, props, children)
 	return inst
 end
 
--- Lite mode: owned by Low Graphic / Disable 3D. While on, UI tweens become instant property writes.
-local Lite = { on = false, owners = {} }
-local WEAK_K = { __mode = "k" }
-local function applyProps(inst, props)
-	for k, v in pairs(props) do inst[k] = v end
-end
-
 local function tw(inst, t, props, style, dir)
-	if Lite.on then pcall(applyProps, inst, props); return nil end
 	local ok, tween = pcall(function()
 		local tr = TweenService:Create(inst, TweenInfo.new(t, style or Enum.EasingStyle.Quint, dir or Enum.EasingDirection.Out), props)
 		tr:Play()
@@ -281,17 +266,6 @@ local UI = {
 	Open = false,
 }
 
--- Looping UI tweens register a hook here; Lite mode pauses them (they keep redrawing the window every frame).
-UI.LiteHooks = {}
-function UI.SetLite(owner, on)
-	local was = Lite.on
-	Lite.owners[owner] = on or nil
-	Lite.on = next(Lite.owners) ~= nil
-	if Lite.on ~= was then
-		for _, h in ipairs(UI.LiteHooks) do pcall(h, Lite.on) end
-	end
-end
-
 --------------------------------------------------------------------------------
 -- Notifications
 --------------------------------------------------------------------------------
@@ -363,50 +337,26 @@ end))
 -- Feature modules (logic only, no UI)
 --------------------------------------------------------------------------------
 -- Noclip with owners, so Auto Win and the Noclip toggle never fight each other.
-local Noclip = { owners = {}, conn = nil, saved = setmetatable({}, WEAK_K), parts = {}, n = 0, char = nil, addConn = nil }
-local function noclipTrack(d)
-	if d:IsA("BasePart") then
-		local N = Noclip
-		N.n += 1
-		N.parts[N.n] = d
-	end
-end
-local function noclipWatch(char)
-	local N = Noclip
-	if N.addConn then N.addConn:Disconnect(); N.addConn = nil end
-	N.char, N.parts, N.n = char, {}, 0
-	if not char then return end
-	for _, d in ipairs(char:GetDescendants()) do noclipTrack(d) end
-	N.addConn = char.DescendantAdded:Connect(noclipTrack)
-end
+local Noclip = { owners = {}, conn = nil, saved = {} }
 function Noclip.Set(owner, on)
 	Noclip.owners[owner] = on or nil
 	if next(Noclip.owners) then
 		if not Noclip.conn then
-			-- The character's parts are cached and kept up to date through DescendantAdded: no GetDescendants() table per frame.
 			Noclip.conn = RunService.Stepped:Connect(function()
-				local N = Noclip
 				local char = LocalPlayer.Character
-				if char ~= N.char then noclipWatch(char) end
-				local parts, saved, i, n = N.parts, N.saved, 1, N.n
-				while i <= n do
-					local p = parts[i]
-					if p.Parent then
-						if p.CanCollide then saved[p] = true; p.CanCollide = false end
-						i += 1
-					else
-						parts[i] = parts[n]; parts[n] = nil; n -= 1
+				if not char then return end
+				for _, p in ipairs(char:GetDescendants()) do
+					if p:IsA("BasePart") and p.CanCollide then
+						Noclip.saved[p] = true
+						p.CanCollide = false
 					end
 				end
-				N.n = n
 			end)
 		end
 	else
 		if Noclip.conn then Noclip.conn:Disconnect(); Noclip.conn = nil end
-		if Noclip.addConn then Noclip.addConn:Disconnect(); Noclip.addConn = nil end
-		Noclip.char, Noclip.parts, Noclip.n = nil, {}, 0
 		for p in pairs(Noclip.saved) do if p.Parent then p.CanCollide = true end end
-		Noclip.saved = setmetatable({}, WEAK_K)
+		Noclip.saved = {}
 	end
 end
 
@@ -598,25 +548,12 @@ end
 -- Part engine (Ring / Black Hole / Bring) ---------------------------------
 local PartEngine = { mode = nil, items = {}, order = {}, radius = 25, speed = 3, angle = 0, refreshT = 99 }
 
-local function characterList()
-	local list, n = {}, 0
+local function isPlayerPart(part)
 	for _, p in ipairs(Players:GetPlayers()) do
 		local c = p.Character
-		if c then n += 1; list[n] = c end
-	end
-	return list
-end
-
-local function inAnyCharacter(part, chars)
-	for i = 1, #chars do
-		if part:IsDescendantOf(chars[i]) then return true end
+		if c and part:IsDescendantOf(c) then return true end
 	end
 	return false
-end
-
-local function partMaxDim(part)
-	local s = part.Size
-	return math.max(s.X, s.Y, s.Z)
 end
 
 local function attachPart(part)
@@ -632,345 +569,32 @@ end
 
 function PartEngine.Refresh()
 	local items = PartEngine.items
+	for part in pairs(items) do if not part.Parent then items[part] = nil end end
 	local count = 0
-	for part in pairs(items) do
-		if part.Parent then count += 1 else items[part] = nil end
-	end
+	for _ in pairs(items) do count += 1 end
 	local cam = Workspace.CurrentCamera
-	local shapeMode = PartEngine.mode == "shape"
-	local cap = shapeMode and CONFIG.MaxShapeParts or CONFIG.MaxPartsTracked
-	local added = 0
-	-- Already at the cap: nothing can be added, so the whole-workspace scan is skipped.
-	if count < cap then
-		local chars = characterList()
-		for _, d in ipairs(Workspace:GetDescendants()) do
-			if count >= cap then break end
-			if d:IsA("BasePart") and not d.Anchored and not items[d] and d.Name ~= "JestHUB_Platform"
-				and d.Size.Magnitude <= CONFIG.MaxPartSize
-				and (not shapeMode or partMaxDim(d) <= CONFIG.ShapePartMaxDim) then
-				local rp = d.AssemblyRootPart
-				if not (rp and rp.Anchored) and not inAnyCharacter(d, chars) and not (cam and d:IsDescendantOf(cam)) then
-					attachPart(d); count += 1; added += 1
-				end
+	for _, d in ipairs(Workspace:GetDescendants()) do
+		if count >= CONFIG.MaxPartsTracked then break end
+		if d:IsA("BasePart") and not d.Anchored and not items[d] and d.Name ~= "JestHUB_Platform"
+			and d.Size.Magnitude <= CONFIG.MaxPartSize then
+			local rp = d.AssemblyRootPart
+			if not (rp and rp.Anchored) and not isPlayerPart(d) and not (cam and d:IsDescendantOf(cam)) then
+				attachPart(d); count += 1
 			end
 		end
 	end
-	-- Nothing new found: scan less often.
-	PartEngine.refreshEvery = added > 0 and 2 or 4
-	local order, n = {}, 0
-	for part in pairs(items) do n += 1; order[n] = part end
+	local order = {}
+	for part in pairs(items) do order[#order + 1] = part end
 	PartEngine.order = order
 end
 
 function PartEngine.Release()
-	if PartEngine.shape then PartEngine.shape.lastList = nil end
 	for part, info in pairs(PartEngine.items) do
-		pcall(function() info.ap:Destroy(); info.att:Destroy(); if info.ao then info.ao:Destroy() end end)
+		pcall(function() info.ap:Destroy(); info.att:Destroy() end)
 		if part.Parent then part.CanCollide = info.canCollide end
 	end
 	PartEngine.items = {}
 	PartEngine.order = {}
-end
-
--- Shape parts: the data below is pure geometry (height = 1, centered on 0,0) ---
-local ShapeData = {}
-do
-	local function arc(cx, cy, rx, ry, a0, a1, n)
-		local pts = {}
-		for i = 0, n do
-			local a = math.rad(a0 + (a1 - a0) * i / n)
-			pts[#pts + 1] = { cx + math.cos(a) * rx, cy + math.sin(a) * ry }
-		end
-		return pts
-	end
-	local function chain(...)
-		local out = {}
-		for _, list in ipairs({ ... }) do
-			for _, p in ipairs(list) do
-				local last = out[#out]
-				if not last or math.abs(last[1] - p[1]) > 1e-6 or math.abs(last[2] - p[2]) > 1e-6 then out[#out + 1] = p end
-			end
-		end
-		return out
-	end
-	local function stroke(pts, sharp, closed) return { pts = pts, sharp = sharp or false, closed = closed or false } end
-	local function dist(a, b) return math.sqrt((a[1] - b[1]) ^ 2 + (a[2] - b[2]) ^ 2) end
-
-	-- Each glyph returns its width and its strokes (cap height 1, baseline 0).
-	local GLYPH = {
-		I = function() return 0.3, { stroke({ { 0, 1 }, { 0.3, 1 } }, true), stroke({ { 0.15, 1 }, { 0.15, 0 } }, true), stroke({ { 0, 0 }, { 0.3, 0 } }, true) } end,
-		U = function() return 0.6, { stroke(chain({ { 0, 1 } }, arc(0.3, 0.3, 0.3, 0.3, 180, 360, 14), { { 0.6, 1 } })) } end,
-		J = function() return 0.5, { stroke(chain({ { 0.5, 1 }, { 0.5, 0.28 } }, arc(0.25, 0.28, 0.25, 0.28, 0, -180, 14))) } end,
-		e = function() return 0.5, { stroke(chain({ { 0, 0.31 }, { 0.5, 0.31 } }, arc(0.25, 0.31, 0.25, 0.31, 0, 320, 18))) } end,
-		s = function() return 0.5, { stroke(chain(arc(0.25, 0.465, 0.22, 0.155, 35, 270, 12), arc(0.25, 0.155, 0.25, 0.155, 90, -145, 12))) } end,
-		t = function() return 0.45, { stroke(chain({ { 0.17, 0.88 }, { 0.17, 0.15 } }, arc(0.32, 0.15, 0.15, 0.15, 180, 270, 6))), stroke({ { 0, 0.62 }, { 0.42, 0.62 } }, true) } end,
-		H = function() return 0.6, { stroke({ { 0, 0 }, { 0, 1 } }, true), stroke({ { 0.6, 0 }, { 0.6, 1 } }, true), stroke({ { 0, 0.5 }, { 0.6, 0.5 } }, true) } end,
-		B = function() return 0.63, {
-			stroke({ { 0, 0 }, { 0, 1 } }, true),
-			stroke(chain({ { 0, 1 }, { 0.35, 1 } }, arc(0.35, 0.75, 0.25, 0.25, 90, -90, 10), { { 0, 0.5 } })),
-			stroke(chain({ { 0.2, 0.5 }, { 0.38, 0.5 } }, arc(0.38, 0.25, 0.25, 0.25, 90, -90, 10), { { 0, 0 } })),
-		} end,
-		heart = function()
-			local pts, n = {}, 64
-			local minX, maxX, minY, maxY = math.huge, -math.huge, math.huge, -math.huge
-			for i = 0, n - 1 do
-				local t = 2 * math.pi * i / n
-				local x = 16 * math.sin(t) ^ 3
-				local y = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
-				pts[#pts + 1] = { x, y }
-				minX, maxX, minY, maxY = math.min(minX, x), math.max(maxX, x), math.min(minY, y), math.max(maxY, y)
-			end
-			local sc = 0.9 / (maxY - minY)
-			for _, p in ipairs(pts) do p[1] = (p[1] - minX) * sc; p[2] = (p[2] - minY) * sc + 0.05 end
-			return (maxX - minX) * sc, { stroke(pts, false, true) }
-		end,
-	}
-
-	local function text(names, gap)
-		local x, strokes = 0, {}
-		for _, name in ipairs(names) do
-			local w, list = GLYPH[name]()
-			for _, s in ipairs(list) do
-				local pts = {}
-				for i, p in ipairs(s.pts) do pts[i] = { p[1] + x, p[2] } end
-				strokes[#strokes + 1] = stroke(pts, s.sharp, s.closed)
-			end
-			x += w + gap
-		end
-		return strokes
-	end
-
-	local BUILD = {
-		love = function() return text({ "I", "heart", "U" }, 0.28) end,
-		jesthub = function() return text({ "J", "e", "s", "t", "H", "U", "B" }, 0.16) end,
-		star = function()
-			local pts = {}
-			for i = 0, 9 do
-				local a = math.rad(90 + 36 * i)
-				local r = (i % 2 == 0) and 0.5 or 0.19
-				pts[#pts + 1] = { math.cos(a) * r, math.sin(a) * r }
-			end
-			return { stroke(pts, true, true) }
-		end,
-		finger = function()
-			local P = {
-				{ -0.22, 0 }, { -0.24, 0.16 }, { -0.34, 0.24 }, { -0.36, 0.34 }, { -0.31, 0.42 }, { -0.26, 0.44 }, { -0.26, 0.54 },
-				{ -0.24, 0.58 }, { -0.11, 0.58 }, { -0.09, 0.55 }, { -0.08, 0.92 }, { -0.06, 0.98 }, { 0, 1 }, { 0.06, 0.98 },
-				{ 0.08, 0.92 }, { 0.09, 0.55 }, { 0.11, 0.58 }, { 0.23, 0.58 }, { 0.25, 0.54 }, { 0.26, 0.5 }, { 0.28, 0.52 },
-				{ 0.35, 0.52 }, { 0.38, 0.48 }, { 0.38, 0.38 }, { 0.36, 0.22 }, { 0.3, 0.14 }, { 0.26, 0 },
-			}
-			return {
-				stroke(P, true, true),
-				stroke({ { -0.09, 0.55 }, { -0.09, 0.3 } }, true),
-				stroke({ { 0.09, 0.55 }, { 0.09, 0.3 } }, true),
-				stroke({ { 0.25, 0.54 }, { 0.25, 0.32 } }, true),
-			}
-		end,
-	}
-
-	local cache = {}
-	-- Returns { strokes, aspect } with height 1 and the bounding box centered on the origin.
-	function ShapeData.Get(id)
-		if cache[id] then return cache[id] end
-		local strokes = (BUILD[id] or BUILD.love)()
-		local minX, maxX, minY, maxY = math.huge, -math.huge, math.huge, -math.huge
-		for _, s in ipairs(strokes) do
-			for _, p in ipairs(s.pts) do
-				minX, maxX, minY, maxY = math.min(minX, p[1]), math.max(maxX, p[1]), math.min(minY, p[2]), math.max(maxY, p[2])
-			end
-		end
-		local cx, cy, h = (minX + maxX) / 2, (minY + maxY) / 2, maxY - minY
-		for _, s in ipairs(strokes) do
-			for _, p in ipairs(s.pts) do p[1] = (p[1] - cx) / h; p[2] = (p[2] - cy) / h end
-		end
-		cache[id] = { strokes = strokes, aspect = (maxX - minX) / h }
-		return cache[id]
-	end
-
-	local function segLengths(pts, closed)
-		local L = {}
-		for i = 1, #pts - 1 do L[i] = dist(pts[i], pts[i + 1]) end
-		if closed then L[#pts] = dist(pts[#pts], pts[1]) end
-		return L
-	end
-
-	-- Dots placed along the strokes, about `sp` apart (in shape units). Sharp strokes always get a dot on every corner.
-	function ShapeData.Sample(strokes, sp)
-		local out = {}
-		for _, s in ipairs(strokes) do
-			local pts, n = s.pts, #s.pts
-			local L = segLengths(pts, s.closed)
-			if s.sharp then
-				for i = 1, #L do
-					local a, b = pts[i], pts[i % n + 1]
-					local k = math.max(1, math.floor(L[i] / sp + 0.5))
-					for j = 0, k - 1 do out[#out + 1] = { a[1] + (b[1] - a[1]) * j / k, a[2] + (b[2] - a[2]) * j / k } end
-				end
-				if not s.closed then out[#out + 1] = pts[n] end
-			else
-				local total = 0
-				for _, l in ipairs(L) do total += l end
-				local k = math.max(s.closed and 3 or 2, math.floor(total / sp + 0.5) + (s.closed and 0 or 1))
-				local m = s.closed and k or (k - 1)
-				for i = 0, k - 1 do
-					local d = total * i / m
-					for si = 1, #L do
-						local l = L[si]
-						if d <= l or si == #L then
-							local a, b = pts[si], pts[si % n + 1]
-							local t = (l == 0) and 0 or math.min(d / l, 1)
-							out[#out + 1] = { a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t }
-							break
-						end
-						d -= l
-					end
-				end
-			end
-		end
-		return out
-	end
-
-	-- Smallest spacing whose dot count still fits in N parts.
-	function ShapeData.SpacingFor(strokes, N)
-		local lo, hi = 1e-4, 10
-		for _ = 1, 30 do
-			local mid = (lo + hi) / 2
-			if #ShapeData.Sample(strokes, mid) > N then lo = mid else hi = mid end
-		end
-		return hi
-	end
-end
-
--- Shape mode of the part engine: reuses the same attach/release as Ring / Black Hole / Bring.
-PartEngine.shape = {
-	options = { "I ❤️ U", "⭐ Star", "🖕 Finger", "JestHUB" },
-	ids = { ["I ❤️ U"] = "love", ["⭐ Star"] = "star", ["🖕 Finger"] = "finger", ["JestHUB"] = "jesthub" },
-	choice = "I ❤️ U", maxSize = 24, minSize = 5,
-	dirty = true, orderRef = nil, list = {}, layout = nil, layoutKey = nil, fwd = nil, nextId = 0, warned = false,
-}
-
-function PartEngine.ReleaseOne(part)
-	local info = PartEngine.items[part]
-	if not info then return end
-	pcall(function()
-		info.ap:Destroy(); info.att:Destroy()
-		if info.ao then info.ao:Destroy() end
-	end)
-	if part.Parent then part.CanCollide = info.canCollide end
-	PartEngine.items[part] = nil
-end
-
-function PartEngine.DropOrientation()
-	PartEngine.shape.lastList = nil
-	for _, info in pairs(PartEngine.items) do
-		if info.ao then pcall(function() info.ao:Destroy() end); info.ao = nil end
-	end
-end
-
--- N usable parts of typical size d (studs) -> dots, studs per unit of shape height, and number of depth layers.
-function PartEngine.ShapeLayout(N, d)
-	local Shape = PartEngine.shape
-	local def = ShapeData.Get(Shape.ids[Shape.choice] or "love")
-	local su = ShapeData.SpacingFor(def.strokes, N)
-	local S = d / su
-	local layers, dots = 1, nil
-	if S > Shape.maxSize then
-		-- Plenty of parts: cap the size, keep the part spacing, and stack the extra parts in depth layers behind the shape.
-		S = Shape.maxSize
-		dots = ShapeData.Sample(def.strokes, d / S)
-		layers = math.clamp(math.floor(N / math.max(#dots, 1)), 1, 4)
-	else
-		S = math.max(S, Shape.minSize)
-		dots = ShapeData.Sample(def.strokes, su)
-	end
-	if #dots > N then
-		local sub = {}
-		for i = 1, N do sub[i] = dots[math.floor((i - 1) * #dots / N) + 1] end
-		dots = sub
-	end
-	return { dots = dots, scale = S, layers = layers, aspect = def.aspect, gap = math.max(d * 0.9, 0.6) }
-end
-
-function PartEngine.ShapePrepare()
-	local Shape, items = PartEngine.shape, PartEngine.items
-	local list = {}
-	for part, info in pairs(items) do
-		if not part.Parent then
-			items[part] = nil
-		elseif partMaxDim(part) > CONFIG.ShapePartMaxDim then
-			PartEngine.ReleaseOne(part)
-		else
-			if not info.sid then Shape.nextId += 1; info.sid = Shape.nextId end
-			list[#list + 1] = part
-		end
-	end
-	table.sort(list, function(a, b) return items[a].sid < items[b].sid end)
-	local N = #list
-	Shape.list, Shape.orderRef, Shape.dirty = list, PartEngine.order, false
-	if N == 0 then Shape.layout = nil; Shape.layoutKey = nil; return end
-	local dims = {}
-	for i, part in ipairs(list) do dims[i] = partMaxDim(part) end
-	table.sort(dims)
-	local d = math.clamp(dims[math.max(1, math.ceil(N * 0.75))], 0.8, CONFIG.ShapePartMaxDim)
-	local key = string.format("%s|%d|%.1f|%d", Shape.choice, N, d, Shape.maxSize)
-	if key ~= Shape.layoutKey then
-		Shape.layoutKey = key
-		Shape.layout = PartEngine.ShapeLayout(N, d)
-	end
-	if N < 16 and not Shape.warned then
-		Shape.warned = true
-		Notify("Shape Parts", "Only " .. N .. " small loose parts found; the shape will be tiny or sparse.", 4, "error")
-	end
-end
-
-function PartEngine.ShapeStep(root, dt)
-	local Shape, items = PartEngine.shape, PartEngine.items
-	if Shape.orderRef ~= PartEngine.order or Shape.dirty then PartEngine.ShapePrepare() end
-	local list, lay = Shape.list, Shape.layout
-	if not lay or #list == 0 or #lay.dots == 0 then return end
-
-	-- Horizontal view direction, smoothed so the shape follows the camera without snapping.
-	local cam = Workspace.CurrentCamera
-	local look = cam and cam.CFrame.LookVector or root.CFrame.LookVector
-	local flat = Vector3.new(look.X, 0, look.Z)
-	if flat.Magnitude < 0.1 then
-		local rl = root.CFrame.LookVector
-		flat = Vector3.new(rl.X, 0, rl.Z)
-	end
-	if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
-	flat = flat.Unit
-	if not Shape.fwd then Shape.fwd = flat end
-	local blended = Shape.fwd:Lerp(flat, 1 - math.exp(-8 * dt))
-	if blended.Magnitude > 0.01 then Shape.fwd = blended.Unit end
-
-	local fwd, up = Shape.fwd, Vector3.yAxis
-	local right = fwd:Cross(up).Unit
-	local S = lay.scale
-	-- Farther away for bigger shapes so the whole thing fits on screen; bottom edge sits 5 studs above the character's root.
-	local D = math.clamp(math.max((S + 3) / 0.5, S * lay.aspect / 0.9 / 2) - 12, 12, 90)
-	local center = root.Position + fwd * D + up * (5 + S * 0.5)
-	local orient = CFrame.fromMatrix(Vector3.zero, right, up, -fwd)
-	-- Same parts, same layout, same target and orientation as last frame: every constraint already holds these values.
-	if Shape.lastList == list and Shape.lastLay == lay and Shape.lastCenter == center and Shape.lastOrient == orient then return end
-	Shape.lastList, Shape.lastLay, Shape.lastCenter, Shape.lastOrient = list, lay, center, orient
-	local dots, n = lay.dots, #lay.dots
-	for k = 1, #list do
-		local part = list[k]
-		local info = items[part]
-		if info and part.Parent then
-			local layer = math.min(math.floor((k - 1) / n), lay.layers - 1)
-			local dot = dots[(k - 1) % n + 1]
-			info.ap.Position = center + right * (dot[1] * S) + up * (dot[2] * S) + fwd * (layer * lay.gap)
-			if not info.ao then
-				info.ao = create("AlignOrientation", {
-					Name = "JestOrient", Mode = Enum.OrientationAlignmentMode.OneAttachment, Attachment0 = info.att,
-					MaxTorque = math.huge, MaxAngularVelocity = math.huge, Responsiveness = 100, RigidityEnabled = false,
-					CFrame = orient, Parent = part,
-				})
-			end
-			info.ao.CFrame = orient
-		end
-	end
 end
 
 local function partStep(dt)
@@ -978,8 +602,7 @@ local function partStep(dt)
 	if not root then return end
 	if sethiddenproperty then pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", math.huge) end
 	PartEngine.refreshT += dt
-	if PartEngine.refreshT > (PartEngine.refreshEvery or 2) then PartEngine.refreshT = 0; PartEngine.Refresh() end
-	if PartEngine.mode == "shape" then PartEngine.ShapeStep(root, dt); return end
+	if PartEngine.refreshT > 2 then PartEngine.refreshT = 0; PartEngine.Refresh() end
 	PartEngine.angle += dt * PartEngine.speed
 	local order, n = PartEngine.order, #PartEngine.order
 	if n == 0 then return end
@@ -1010,352 +633,12 @@ end
 function PartEngine.SetMode(mode)
 	if PartEngine.mode == mode then return end
 	PartEngine.mode = mode
-	if mode ~= "shape" then
-		PartEngine.DropOrientation()
-		PartEngine.shape.warned, PartEngine.shape.fwd = false, nil
-	end
 	if mode then
 		PartEngine.refreshT = 99
-		PartEngine.refreshEvery = 2
 		Loop.Add("Parts", partStep)
 	else
 		Loop.Remove("Parts")
 		PartEngine.Release()
-	end
-end
-
--- Air / Water walk and Wall walk --------------------------------------------
-local function footOffset(hum, root)
-	if hum.RigType == Enum.HumanoidRigType.R6 then return 2 + root.Size.Y / 2 + hum.HipHeight end
-	return hum.HipHeight + root.Size.Y / 2
-end
-
--- Height of the top terrain-water surface within 24 studs of pos, or nil (also nil when the voxel read is unsupported).
-local function waterSurfaceY(pos)
-	local ok, result = pcall(function()
-		local region = Region3.new(pos - Vector3.new(2, 24, 2), pos + Vector3.new(2, 24, 2)):ExpandToGrid(4)
-		local mats, occ = Workspace.Terrain:ReadVoxels(region, 4)
-		local size = mats.Size
-		local cx, cz = math.ceil(size.X / 2), math.ceil(size.Z / 2)
-		local minY = region.CFrame.Position.Y - region.Size.Y / 2
-		for y = size.Y, 1, -1 do
-			local o = occ[cx][y][cz]
-			if mats[cx][y][cz] == Enum.Material.Water and o > 0 then return minY + (y - 1) * 4 + o * 4 end
-		end
-		return nil
-	end)
-	return ok and result or nil
-end
-
-local AirWalk = { on = false, part = nil, level = nil, target = nil, conn = nil, lastRoot = nil, savedSwim = nil, size = 14, climb = 25 }
-
-function AirWalk.Step(_, dt)
-	local root, hum, plat = getRoot(), getHum(), AirWalk.part
-	if not (root and hum and plat and plat.Parent) then return end
-	if AirWalk.lastRoot ~= root then AirWalk.lastRoot = root; AirWalk.level = nil; AirWalk.target = nil end
-	if not AirWalk.level then
-		local feet = root.Position.Y - footOffset(hum, root)
-		AirWalk.level = feet
-		local ws = waterSurfaceY(root.Position)
-		if ws and ws >= feet - 3 and ws <= feet + 8 then AirWalk.target = ws end
-	end
-	if AirWalk.target then
-		AirWalk.level = math.min(AirWalk.level + 40 * dt, AirWalk.target)
-		if AirWalk.level >= AirWalk.target then AirWalk.target = nil end
-	end
-	if not UserInputService:GetFocusedTextBox() then
-		local dir = (UserInputService:IsKeyDown(Enum.KeyCode.E) and 1 or 0) - (UserInputService:IsKeyDown(Enum.KeyCode.Q) and 1 or 0)
-		if dir ~= 0 then AirWalk.level += dir * AirWalk.climb * dt; AirWalk.target = nil end
-	end
-	-- Swimming would override walking inside terrain water, so keep that state off while the platform is active.
-	if hum:GetStateEnabled(Enum.HumanoidStateType.Swimming) then
-		pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.Swimming, false)
-	end
-	if hum:GetState() == Enum.HumanoidStateType.Swimming then
-		pcall(hum.ChangeState, hum, Enum.HumanoidStateType.Running)
-	end
-	local v = root.AssemblyLinearVelocity
-	plat.CFrame = CFrame.new(root.Position.X + v.X * dt * 2, AirWalk.level - 0.5, root.Position.Z + v.Z * dt * 2)
-end
-
-function AirWalk.Set(on)
-	on = on and true or false
-	if on == AirWalk.on then return end
-	AirWalk.on = on
-	if on then
-		local hum = getHum()
-		AirWalk.savedSwim = hum and hum:GetStateEnabled(Enum.HumanoidStateType.Swimming)
-		AirWalk.level, AirWalk.target, AirWalk.lastRoot = nil, nil, nil
-		AirWalk.part = create("Part", {
-			Name = "JestHUB_AirWalk", Anchored = true, CanCollide = true, CanTouch = false, Transparency = 1,
-			Size = Vector3.new(AirWalk.size, 1, AirWalk.size), Parent = Workspace,
-		})
-		AirWalk.conn = RunService.Stepped:Connect(AirWalk.Step)
-	else
-		if AirWalk.conn then AirWalk.conn:Disconnect(); AirWalk.conn = nil end
-		if AirWalk.part then AirWalk.part:Destroy(); AirWalk.part = nil end
-		local hum = getHum()
-		if hum and AirWalk.savedSwim ~= false then
-			pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Swimming, true) end)
-		end
-	end
-end
-
--- Wall walk: PlatformStand + BodyVelocity/BodyGyro (same building blocks as Fly), with the "up" direction following the surface.
-local WallWalk = {
-	on = false, bv = nil, bg = nil, jumpConn = nil, params = nil, filterT = 0,
-	normal = Vector3.yAxis, attached = false, detachUntil = 0, look = nil,
-	hum = nil, anim = {},
-}
-
--- PlatformStand keeps movement stable (as in Fly) but stops the Animate script, so Animate is paused and the idle / run / fall
--- animations it uses (custom packs from the Animation tab included) are played from the Animator here instead.
-function WallWalk.StopAnim(skipAnimate)
-	local A = WallWalk.anim
-	for _, key in ipairs({ "idle", "move", "air" }) do
-		if A[key] then pcall(function() A[key]:Stop(0.1) end); A[key] = nil end
-	end
-	if A.animate and not skipAnimate and A.animate.Parent then A.animate.Disabled = false end
-	WallWalk.anim = {}
-end
-
-local function wallSetupAnim(hum)
-	WallWalk.StopAnim(true)
-	local A = WallWalk.anim
-	local char = hum.Parent
-	local animate = char and char:FindFirstChild("Animate")
-	local animator = hum:FindFirstChildOfClass("Animator")
-	if not (animate and animator) then return end
-	local function idOf(folder, name)
-		local f = animate:FindFirstChild(folder)
-		local a = f and f:FindFirstChild(name)
-		return a and a:IsA("Animation") and a.AnimationId or nil
-	end
-	local ids = { idle = idOf("idle", "Animation1"), move = idOf("run", "RunAnim") or idOf("walk", "WalkAnim"), air = idOf("fall", "FallAnim") }
-	animate.Disabled = true
-	for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do tr:Stop(0) end
-	A.animate = animate
-	for key, id in pairs(ids) do
-		if id and id ~= "" then
-			local a = Instance.new("Animation")
-			a.AnimationId = id
-			local ok, track = pcall(function() return animator:LoadAnimation(a) end)
-			if ok and track then track.Priority = Enum.AnimationPriority.Movement; track.Looped = true; A[key] = track end
-			a:Destroy()
-		end
-	end
-end
-
-function WallWalk.Setup(hum)
-	if WallWalk.hum == hum then return end
-	WallWalk.Teardown()
-	WallWalk.hum = hum
-	wallSetupAnim(hum)
-end
-
-function WallWalk.Teardown()
-	local hum = WallWalk.hum
-	WallWalk.hum = nil
-	WallWalk.StopAnim(false)
-	if hum and hum.Parent and not Loop.fns["Fly"] then hum.PlatformStand = false end
-end
-
-function WallWalk.UpdateAnim(speed, attached)
-	local A = WallWalk.anim
-	local want = (not attached) and "air" or (speed > 1 and "move" or "idle")
-	if not A[want] then want = (A.idle and "idle") or nil end
-	for _, key in ipairs({ "idle", "move", "air" }) do
-		local tr = A[key]
-		if tr and key ~= want and tr.IsPlaying then tr:Stop(0.15) end
-	end
-	local tr = want and A[want]
-	if tr then
-		if not tr.IsPlaying then tr:Play(0.15) end
-		if want == "move" then tr:AdjustSpeed(math.clamp(speed / 14.5, 0.4, 3)) end
-	end
-end
-
-function WallWalk.Destroy()
-	if WallWalk.bv then WallWalk.bv:Destroy(); WallWalk.bv = nil end
-	if WallWalk.bg then WallWalk.bg:Destroy(); WallWalk.bg = nil end
-end
-
-local function wallFilter()
-	local list = {}
-	for _, p in ipairs(Players:GetPlayers()) do if p.Character then list[#list + 1] = p.Character end end
-	if AirWalk.part then list[#list + 1] = AirWalk.part end
-	if AutoWin.platform then list[#list + 1] = AutoWin.platform end
-	for part in pairs(PartEngine.items) do list[#list + 1] = part end
-	return list
-end
-
-local function wallProbe(origin, direction)
-	return Workspace:Raycast(origin, direction, WallWalk.params)
-end
-
-function WallWalk.Step(dt)
-	local root, hum, cam = getRoot(), getHum(), Workspace.CurrentCamera
-	if not (root and hum and cam) then return end
-	-- Fly owns the same BodyVelocity/PlatformStand slot, so Wall Walk pauses while Fly is on.
-	if Loop.fns["Fly"] then WallWalk.Destroy(); WallWalk.Teardown(); return end
-	local W, now = WallWalk, os.clock()
-	if now - W.filterT > 0.5 then
-		W.filterT = now
-		W.params.FilterDescendantsInstances = wallFilter()
-	end
-	if not W.bv or W.bv.Parent ~= root then
-		W.Destroy()
-		W.bv = create("BodyVelocity", { MaxForce = Vector3.zero, Velocity = Vector3.zero, Parent = root })
-		W.bg = create("BodyGyro", { MaxTorque = Vector3.new(1, 1, 1) * 1e9, P = 9e4, CFrame = root.CFrame, Parent = root })
-	end
-	WallWalk.Setup(hum)
-	hum.PlatformStand = true
-
-	local pos = root.Position
-	local hover = footOffset(hum, root) - 0.2
-	local n = W.normal
-
-	-- Movement input in the camera's frame (thumbstick/gamepad through MoveDirection, WASD as fallback).
-	local md = hum.MoveDirection
-	local rel = cam.CFrame:VectorToObjectSpace(md)
-	local fi, ri, mag = -rel.Z, rel.X, math.min(md.Magnitude, 1)
-	if md.Magnitude < 0.01 then
-		fi, ri, mag = 0, 0, 0
-		if not UserInputService:GetFocusedTextBox() then
-			fi = (UserInputService:IsKeyDown(Enum.KeyCode.W) and 1 or 0) - (UserInputService:IsKeyDown(Enum.KeyCode.S) and 1 or 0)
-			ri = (UserInputService:IsKeyDown(Enum.KeyCode.D) and 1 or 0) - (UserInputService:IsKeyDown(Enum.KeyCode.A) and 1 or 0)
-			if fi ~= 0 or ri ~= 0 then mag = 1 end
-		end
-	end
-	local inLen = math.sqrt(fi * fi + ri * ri)
-	if inLen > 0.001 then fi, ri = fi / inLen * mag, ri / inLen * mag else fi, ri = 0, 0 end
-
-	-- "Forward" follows the screen: the camera's look direction projected onto the surface, blended with the camera's up
-	-- direction depending on how much the camera looks into / away from the surface. On a wall seen head-on, W goes up it;
-	-- on flat ground this reduces to the usual camera-relative forward.
-	local cl, cu = cam.CFrame.LookVector, cam.CFrame.UpVector
-	local into = cl:Dot(n)
-	local f = (cl - n * into) - (cu - n * cu:Dot(n)) * into
-	if f.Magnitude < 0.01 then f = n:Cross(Vector3.xAxis) end
-	if f.Magnitude < 0.01 then f = n:Cross(Vector3.zAxis) end
-	f = f.Unit
-	local r = f:Cross(n)
-	local move = (f * fi + r * ri) * hum.WalkSpeed
-	local moving = move.Magnitude > 0.1
-	local moveDir = moving and move.Unit or nil
-
-	local vel = Vector3.zero
-	if W.attached and W.trans then
-		-- Rounding a corner: glide to the point on the new surface instead of falling off the old one.
-		local t = W.trans
-		local d = t.target - pos
-		n = t.normal
-		if d.Magnitude < 0.6 or now > t.untilT then W.trans = nil end
-		W.bv.MaxForce = Vector3.new(1, 1, 1) * 1e9
-		W.bv.Velocity = d.Magnitude > 0.01 and d.Unit * math.min(d.Magnitude * 12, 60) or Vector3.zero
-	elseif W.attached then
-		local hit = wallProbe(pos, -n * (hover + 3))
-		local dir = moveDir or W.lastMove
-		local rounded = false
-		if moveDir then
-			-- Inner corner: a surface in front of us becomes the new floor.
-			local ahead = wallProbe(pos, moveDir * (hover + 1.5))
-			if ahead and ahead.Normal:Dot(n) < 0.7 then
-				n = ahead.Normal
-				hit = wallProbe(pos, -n * (hover + 3))
-			end
-		end
-		if not hit and dir then
-			-- Outer corner (edge of the wall / top of a block): start above the edge, inside the old surface's footprint,
-			-- and cast back toward where we came from to land on the face the edge turns into.
-			local len = hover * 2.4 + move.Magnitude * dt * 2
-			local c = wallProbe(pos + dir * hover * 1.2 - n * (hover + 0.5), -dir * len)
-			if c and c.Normal:Dot(n) < 0.7 then
-				W.trans = { target = c.Position + c.Normal * hover, normal = c.Normal, untilT = now + 0.4 }
-				n = c.Normal
-				rounded = true
-				W.bv.MaxForce = Vector3.new(1, 1, 1) * 1e9
-				W.bv.Velocity = Vector3.zero
-			end
-		end
-		if rounded then
-			-- handled above
-		elseif hit then
-			if hit.Normal:Dot(n) > 0.7 then n = n:Lerp(hit.Normal, 0.3).Unit end
-			local dist = (hit.Position - pos):Dot(-n)
-			vel = move + (-n) * math.clamp((dist - hover) * 12, -40, 40)
-			W.bv.MaxForce = Vector3.new(1, 1, 1) * 1e9
-			W.bv.Velocity = vel
-		else
-			W.attached = false
-			W.bv.MaxForce = Vector3.zero
-		end
-	else
-		W.bv.MaxForce = Vector3.zero
-		-- Airborne: ease the up direction back to world up and look for something to land on.
-		n = n:Lerp(Vector3.yAxis, 0.1)
-		n = n.Magnitude > 0.01 and n.Unit or Vector3.yAxis
-		if now >= W.detachUntil then
-			local v = root.AssemblyLinearVelocity
-			local hit = wallProbe(pos, -n * (hover + 1.5)) or wallProbe(pos, Vector3.new(0, -(hover + 1.5), 0))
-				or (v.Magnitude > 5 and wallProbe(pos, v.Unit * (hover + 1.5)) or nil)
-			if hit then n = hit.Normal; W.attached = true end
-		end
-	end
-	W.normal = n
-
-	-- Orientation: up = surface normal, facing the walking direction (or the last one).
-	if moveDir then W.look = moveDir; W.lastMove = moveDir end
-	local lk = W.look or f
-	lk = lk - n * lk:Dot(n)
-	if lk.Magnitude < 0.01 then lk = f end
-	local back = -lk.Unit
-	-- Turn smoothly instead of snapping, like a normal humanoid.
-	local target = CFrame.fromMatrix(pos, n:Cross(back), n, back)
-	W.cf = W.cf or target
-	W.cf = W.cf:Lerp(target, 1 - math.exp(-14 * dt))
-	W.bg.CFrame = CFrame.new(pos) * W.cf.Rotation
-	WallWalk.UpdateAnim(moving and move.Magnitude or 0, W.attached)
-end
-
-function WallWalk.Jump()
-	local W = WallWalk
-	if not (W.on and W.attached) then return end
-	local root, hum = getRoot(), getHum()
-	if not (root and hum) then return end
-	local jp = hum.UseJumpPower and hum.JumpPower or math.sqrt(2 * Workspace.Gravity * hum.JumpHeight)
-	W.attached, W.trans = false, nil
-	W.detachUntil = os.clock() + 0.3
-	if W.bv then W.bv.MaxForce = Vector3.zero end
-	root.AssemblyLinearVelocity = root.AssemblyLinearVelocity + W.normal * jp
-end
-
-function WallWalk.Set(on)
-	on = on and true or false
-	if on == WallWalk.on then return end
-	WallWalk.on = on
-	if on then
-		WallWalk.params = RaycastParams.new()
-		WallWalk.params.FilterType = Enum.RaycastFilterType.Exclude
-		WallWalk.params.IgnoreWater = true
-		WallWalk.params.RespectCanCollide = true
-		WallWalk.normal, WallWalk.attached, WallWalk.look, WallWalk.filterT, WallWalk.cf = Vector3.yAxis, false, nil, 0, nil
-		WallWalk.trans, WallWalk.lastMove = nil, nil
-		Loop.Add("WallWalk", WallWalk.Step)
-		WallWalk.jumpConn = UserInputService.JumpRequest:Connect(WallWalk.Jump)
-	else
-		Loop.Remove("WallWalk")
-		if WallWalk.jumpConn then WallWalk.jumpConn:Disconnect(); WallWalk.jumpConn = nil end
-		WallWalk.Destroy()
-		WallWalk.Teardown()
-		local root = getRoot()
-		if root then
-			-- Stand the character back up, keeping the direction it was facing.
-			local lv = root.CFrame.LookVector
-			local flat = Vector3.new(lv.X, 0, lv.Z)
-			if flat.Magnitude > 0.01 then root.CFrame = CFrame.lookAt(root.Position, root.Position + flat) end
-			root.AssemblyAngularVelocity = Vector3.zero
-		end
 	end
 end
 
@@ -1575,391 +858,6 @@ function AntiFling.Stop()
 	AntiFling.lastSafe, AntiFling.root = nil, nil
 end
 
--- Performance: Disable 3D Render (AFK) and Low Graphic ---------------------
--- Everything here is client-side. Every change is recorded first and undone when the toggle goes off or the script unloads.
-local Render3D = { on = false, fps = 20, prevCap = nil }
-
-function Render3D.ApplyCap()
-	if Render3D.on and setfpscap then pcall(setfpscap, Render3D.fps) end
-end
-
--- Returns true when the requested state is active afterwards.
-function Render3D.Set(on)
-	on = on and true or false
-	if on == Render3D.on then return true end
-	if on then
-		if not pcall(function() RunService:Set3dRenderingEnabled(false) end) then return false end
-		Render3D.on = true
-		-- The FPS cap is only touched when the executor provides setfpscap. Without getfpscap the old cap is unknown: 0 (no cap) is restored.
-		if setfpscap then
-			local okGet, cur = false, nil
-			if getfpscap then okGet, cur = pcall(getfpscap) end
-			Render3D.prevCap = (okGet and tonumber(cur)) or 0
-			pcall(setfpscap, Render3D.fps)
-		end
-		UI.SetLite("Render3D", true)
-	else
-		Render3D.on = false
-		pcall(function() RunService:Set3dRenderingEnabled(true) end)
-		if setfpscap and Render3D.prevCap then pcall(setfpscap, Render3D.prevCap) end
-		Render3D.prevCap = nil
-		UI.SetLite("Render3D", false)
-	end
-	return true
-end
-
-local LG_OFF_PROP = { -- class -> property that must be false to switch the effect off
-	Fire = "Enabled", Smoke = "Enabled", Sparkles = "Enabled", Trail = "Enabled", Beam = "Enabled", Clouds = "Enabled",
-	PointLight = "Enabled", SpotLight = "Enabled", SurfaceLight = "Enabled",
-	Explosion = "Visible", ForceField = "Visible",
-}
-local LG_POST = {
-	BloomEffect = true, BlurEffect = true, ColorCorrectionEffect = true, DepthOfFieldEffect = true,
-	SunRaysEffect = true, ColorGradingEffect = true,
-}
-local LG_ZERO_RANGE = NumberRange.new(0, 0)
-local LG_ZERO_SIZE = NumberSequence.new(0)
-local LG_PERFORMANCE = Enum.RenderFidelity.Performance
-local LG_NO_NAMES = Enum.HumanoidDisplayDistanceType.None
-local LG_BUDGET = 0.003        -- seconds of work per frame spent applying / restoring
-local LG_ENFORCE_PER_FRAME = 150
-local LG_QUEUE_MAX = 60000
-
-local LowGfx = {
-	on = false, jan = nil, dropped = false, pushed = 0, sweepT = 0,
-	queue = {}, qHead = 1, qTail = 0,
-	track = {}, tracked = setmetatable({}, WEAK_K), cursor = 1,
-	-- Originals live in weak tables: a destroyed instance never keeps data alive.
-	orig = setmetatable({}, WEAK_K),      -- instance -> what is needed to undo the change
-	partState = setmetatable({}, WEAK_K), -- BasePart -> CastShadow (1 bit) + RenderFidelity value * 2
-	partRefl = setmetatable({}, WEAK_K),  -- BasePart -> original Reflectance (only stored when it was not 0)
-	acc = setmetatable({}, WEAK_K),       -- accessory handles hidden for other players
-	globals = nil, restoreList = nil, restoreIdx = 1, restoreN = 0,
-}
-
-function LowGfx.OriginalGlobalShadows()
-	local r = LowGfx.globals and LowGfx.globals["Lighting.GlobalShadows"]
-	if r then return r.old end
-	return nil
-end
-
-local function lgGet(obj, name)
-	local ok, v = pcall(function() return obj[name] end)
-	if ok then return true, v end
-	if gethiddenproperty then
-		local ok2, v2 = pcall(gethiddenproperty, obj, name)
-		if ok2 then return true, v2 end
-	end
-	return false
-end
-
-local function lgPut(obj, name, value)
-	if pcall(function() obj[name] = value end) then return true end
-	if sethiddenproperty and pcall(sethiddenproperty, obj, name, value) then return true end
-	return false
-end
-
-local RobloxSettings = settings -- the Settings tab below uses the local name `settings`
-
-local function lgTargets()
-	local list = {
-		{ "Lighting.GlobalShadows", Lighting, "GlobalShadows", false },
-		{ "Lighting.ShadowSoftness", Lighting, "ShadowSoftness", 0 },
-		{ "Lighting.EnvironmentSpecularScale", Lighting, "EnvironmentSpecularScale", 0 },
-	}
-	local terrain = Workspace:FindFirstChildOfClass("Terrain")
-	if terrain then
-		list[#list + 1] = { "Terrain.WaterWaveSize", terrain, "WaterWaveSize", 0 }
-		list[#list + 1] = { "Terrain.WaterWaveSpeed", terrain, "WaterWaveSpeed", 0 }
-		list[#list + 1] = { "Terrain.WaterReflectance", terrain, "WaterReflectance", 0 }
-		list[#list + 1] = { "Terrain.Decoration", terrain, "Decoration", false }
-	end
-	local okR, rs = pcall(function() return RobloxSettings().Rendering end)
-	if okR and rs then list[#list + 1] = { "Rendering.QualityLevel", rs, "QualityLevel", Enum.QualityLevel.Level01 } end
-	return list
-end
-
--- Global settings (lighting, terrain water/grass, render quality). Called on start and then once per second,
--- because the game or the Fullbright toggle may write some of these back. Returns total, list of unsupported names.
-function LowGfx.ApplyGlobals()
-	local LG = LowGfx
-	LG.globals = LG.globals or {}
-	local targets = lgTargets()
-	local bad = {}
-	for _, t in ipairs(targets) do
-		local label, obj, name, value = t[1], t[2], t[3], t[4]
-		local okGet, cur = lgGet(obj, name)
-		if not okGet then
-			bad[#bad + 1] = label
-		else
-			if not LG.globals[label] then LG.globals[label] = { obj = obj, name = name, old = cur } end
-			if cur ~= value and not lgPut(obj, name, value) then bad[#bad + 1] = label end
-		end
-	end
-	return #targets, bad
-end
-
-local function lgTrack(inst)
-	local LG = LowGfx
-	if not LG.tracked[inst] then
-		LG.tracked[inst] = true
-		LG.track[#LG.track + 1] = inst
-	end
-end
-
-local function lgPart(inst, cn)
-	local LG = LowGfx
-	if cn == "Terrain" then return end
-	if LG.partState[inst] == nil then
-		local hasFidelity = (cn == "MeshPart" or cn == "UnionOperation")
-		local code = inst.CastShadow and 1 or 0
-		if hasFidelity then code += inst.RenderFidelity.Value * 2 end
-		LG.partState[inst] = code
-		if inst.CastShadow then inst.CastShadow = false end
-		if hasFidelity and inst.RenderFidelity ~= LG_PERFORMANCE then inst.RenderFidelity = LG_PERFORMANCE end
-		local r = inst.Reflectance
-		if r ~= 0 then LG.partRefl[inst] = r; inst.Reflectance = 0 end
-	end
-	-- Accessories of other players are not drawn (client-only transparency, no collision or physics change).
-	local par = inst.Parent
-	if par and par.ClassName == "Accessory" and not LG.acc[inst] and par.Parent ~= LocalPlayer.Character then
-		LG.acc[inst] = true
-		inst.LocalTransparencyModifier = 1
-	end
-end
-
-local function lgApply(inst)
-	local LG = LowGfx
-	local cn = inst.ClassName
-	local prop = LG_OFF_PROP[cn]
-	if prop then
-		if inst[prop] then LG.orig[inst] = true; inst[prop] = false end
-		lgTrack(inst)
-	elseif cn == "ParticleEmitter" then
-		if not LG.orig[inst] then
-			LG.orig[inst] = { enabled = inst.Enabled, rate = inst.Rate, life = inst.Lifetime, size = inst.Size }
-		end
-		-- Emit() ignores Enabled, so lifetime and size are zeroed as well.
-		inst.Enabled = false; inst.Rate = 0; inst.Lifetime = LG_ZERO_RANGE; inst.Size = LG_ZERO_SIZE
-		lgTrack(inst)
-	elseif cn == "Decal" or cn == "Texture" then
-		local t = inst.Transparency
-		if t < 1 then LG.orig[inst] = t; inst.Transparency = 1 end
-	elseif cn == "Humanoid" then
-		if LG.orig[inst] == nil then LG.orig[inst] = inst.DisplayDistanceType end
-		inst.DisplayDistanceType = LG_NO_NAMES
-	elseif cn == "Atmosphere" then
-		if not LG.orig[inst] then LG.orig[inst] = { d = inst.Density, h = inst.Haze, g = inst.Glare } end
-		inst.Density = 0; inst.Haze = 0; inst.Glare = 0
-		lgTrack(inst)
-	elseif cn == "Sky" then
-		if not LG.orig[inst] then LG.orig[inst] = { s = inst.StarCount, c = inst.CelestialBodiesShown } end
-		inst.StarCount = 0; inst.CelestialBodiesShown = false
-	elseif LG_POST[cn] then
-		if inst.Enabled then LG.orig[inst] = true; inst.Enabled = false end
-		lgTrack(inst)
-	elseif inst:IsA("BasePart") then
-		lgPart(inst, cn)
-	end
-end
-
--- Things the game may switch back on (emitters, lights, post effects, atmosphere) are re-checked in slices.
-local function lgEnforceOne(inst)
-	local LG = LowGfx
-	local cn = inst.ClassName
-	local prop = LG_OFF_PROP[cn]
-	if prop then
-		if inst[prop] then LG.orig[inst] = true; inst[prop] = false end
-	elseif cn == "ParticleEmitter" then
-		if inst.Enabled then
-			local o = LG.orig[inst]
-			if type(o) == "table" then o.enabled = true end
-			inst.Enabled = false
-		end
-		if inst.Rate ~= 0 then inst.Rate = 0 end
-		if inst.Lifetime.Max ~= 0 then inst.Lifetime = LG_ZERO_RANGE end
-	elseif cn == "Atmosphere" then
-		if inst.Density ~= 0 then inst.Density = 0 end
-	elseif LG_POST[cn] then
-		if inst.Enabled then LG.orig[inst] = true; inst.Enabled = false end
-	end
-end
-
-local function lgEnforce(count)
-	local LG = LowGfx
-	local tr = LG.track
-	local n = #tr
-	if n == 0 then return end
-	local i = LG.cursor
-	for _ = 1, math.min(count, n) do
-		if i > n then i = 1 end
-		local inst = tr[i]
-		if inst.Parent then
-			pcall(lgEnforceOne, inst)
-			i += 1
-		else
-			LG.tracked[inst] = nil
-			tr[i] = tr[n]; tr[n] = nil; n -= 1
-		end
-	end
-	LG.cursor = i
-end
-
-function LowGfx.Push(inst)
-	local LG = LowGfx
-	-- More new instances than the cap since the last scan (e.g. a huge disaster): stop queueing, one rescan follows when the queue is empty.
-	if LG.pushed >= LG_QUEUE_MAX then LG.dropped = true; return end
-	LG.pushed += 1
-	local t = LG.qTail + 1
-	LG.qTail = t
-	LG.queue[t] = inst
-end
-
-function LowGfx.Rescan()
-	local list = Workspace:GetDescendants()
-	local n = #list
-	for _, d in ipairs(Lighting:GetDescendants()) do n += 1; list[n] = d end
-	LowGfx.queue, LowGfx.qHead, LowGfx.qTail, LowGfx.dropped, LowGfx.pushed = list, 1, n, false, 0
-end
-
-local function lgStep(dt)
-	local LG = LowGfx
-	if LG.qHead <= LG.qTail then
-		local q, head, tail = LG.queue, LG.qHead, LG.qTail
-		local t0, n = os.clock(), 0
-		while head <= tail do
-			local inst = q[head]
-			q[head] = nil
-			head += 1
-			if inst and inst.Parent then pcall(lgApply, inst) end
-			n += 1
-			if n % 24 == 0 and os.clock() - t0 > LG_BUDGET then break end
-		end
-		if head > tail then
-			LG.queue, LG.qHead, LG.qTail, LG.pushed = {}, 1, 0, 0
-			if LG.dropped then LG.Rescan() end
-		else
-			LG.qHead = head
-		end
-	end
-	lgEnforce(LG_ENFORCE_PER_FRAME)
-	LG.sweepT += dt
-	if LG.sweepT >= 1 then LG.sweepT = 0; LG.ApplyGlobals() end
-end
-
-local function lgRestoreOne(inst)
-	local LG = LowGfx
-	local o = LG.orig[inst]
-	if o ~= nil then
-		LG.orig[inst] = nil
-		if inst.Parent then
-			local cn = inst.ClassName
-			local prop = LG_OFF_PROP[cn]
-			if prop then
-				inst[prop] = true
-			elseif cn == "ParticleEmitter" then
-				inst.Lifetime = o.life; inst.Size = o.size; inst.Rate = o.rate; inst.Enabled = o.enabled
-			elseif cn == "Decal" or cn == "Texture" then
-				inst.Transparency = o
-			elseif cn == "Humanoid" then
-				inst.DisplayDistanceType = o
-			elseif cn == "Atmosphere" then
-				inst.Density = o.d; inst.Haze = o.h; inst.Glare = o.g
-			elseif cn == "Sky" then
-				inst.StarCount = o.s; inst.CelestialBodiesShown = o.c
-			elseif LG_POST[cn] then
-				inst.Enabled = true
-			end
-		end
-	end
-	local code = LG.partState[inst]
-	if code ~= nil then
-		LG.partState[inst] = nil
-		if inst.Parent then
-			local shadow = (code % 2 == 1)
-			inst.CastShadow = shadow
-			local cn = inst.ClassName
-			if cn == "MeshPart" or cn == "UnionOperation" then
-				inst.RenderFidelity = Enum.RenderFidelity:FromValue((code - (shadow and 1 or 0)) / 2)
-			end
-			local r = LG.partRefl[inst]
-			if r then inst.Reflectance = r end
-			if LG.acc[inst] then inst.LocalTransparencyModifier = 0 end
-		end
-		LG.partRefl[inst] = nil
-		LG.acc[inst] = nil
-	end
-end
-
-function LowGfx.RestoreStep(budget)
-	local LG = LowGfx
-	local list, i, n = LG.restoreList, LG.restoreIdx, LG.restoreN
-	if not list then return end
-	local t0, c = os.clock(), 0
-	while i <= n do
-		local inst = list[i]
-		list[i] = nil
-		i += 1
-		if inst then pcall(lgRestoreOne, inst) end
-		c += 1
-		if c % 24 == 0 and os.clock() - t0 > budget then break end
-	end
-	if i > n then LG.restoreList = nil else LG.restoreIdx = i end
-end
-
-function LowGfx.FinishRestore()
-	while LowGfx.restoreList do LowGfx.RestoreStep(math.huge) end
-end
-
-function LowGfx.Start()
-	local LG = LowGfx
-	if LG.on then return end
-	LG.FinishRestore() -- a previous restore must be complete, otherwise recorded originals would be mistaken for applied changes
-	LG.on = true
-	local jan = Janitor.new()
-	LG.jan = jan
-	jan:Add(Workspace.DescendantAdded:Connect(LG.Push))
-	jan:Add(Lighting.DescendantAdded:Connect(LG.Push))
-	local total, bad = LG.ApplyGlobals()
-	LG.Rescan()
-	Loop.Add("LowGfx", lgStep)
-	UI.SetLite("LowGfx", true)
-	Notify("Low Graphic", string.format("Enabled: %d/%d global settings applied", total - #bad, total), 3.5)
-	if #bad > 0 then
-		warn("[JestHUB] Low Graphic: not supported by this executor/client: " .. table.concat(bad, ", "))
-	end
-end
-
--- sync = true restores everything before returning (used on unload); otherwise the restore is spread over a few frames.
-function LowGfx.Stop(sync)
-	local LG = LowGfx
-	if not LG.on then return end
-	LG.on = false
-	Loop.Remove("LowGfx")
-	if LG.jan then LG.jan:Clean(); LG.jan = nil end
-	if LG.globals then
-		for _, rec in pairs(LG.globals) do lgPut(rec.obj, rec.name, rec.old) end
-		LG.globals = nil
-	end
-	local list, n = {}, 0
-	for inst in pairs(LG.orig) do n += 1; list[n] = inst end
-	for inst in pairs(LG.partState) do n += 1; list[n] = inst end
-	LG.restoreList, LG.restoreIdx, LG.restoreN = list, 1, n
-	LG.queue, LG.qHead, LG.qTail, LG.dropped, LG.pushed = {}, 1, 0, false, 0
-	LG.track, LG.tracked, LG.cursor = {}, setmetatable({}, WEAK_K), 1
-	UI.SetLite("LowGfx", false)
-	if sync then
-		LG.FinishRestore()
-	else
-		task.spawn(function()
-			while LG.restoreList do
-				LG.RestoreStep(LG_BUDGET * 1.5)
-				if LG.restoreList then RunService.Heartbeat:Wait() end
-			end
-		end)
-	end
-end
-
 -- Visuals -----------------------------------------------------------------
 local ESP = { entries = {}, acc = 0 }
 local function clearEntry(e)
@@ -1969,7 +867,6 @@ local function clearEntry(e)
 end
 function ESP.Start()
 	Loop.Add("ESP", function(dt)
-		if Render3D.on then return end -- nothing is drawn while 3D rendering is off
 		ESP.acc += dt
 		if ESP.acc < 0.25 then return end
 		ESP.acc = 0
@@ -2000,10 +897,7 @@ function ESP.Start()
 						ESP.entries[p] = e
 					end
 					local dist = myRoot and math.floor((root.Position - myRoot.Position).Magnitude) or 0
-					if e.dist ~= dist then
-						e.dist = dist
-						e.lbl.Text = string.format("%s [%dm]", p.DisplayName, dist)
-					end
+					e.lbl.Text = string.format("%s [%dm]", p.DisplayName, dist)
 				elseif e then
 					clearEntry(e); ESP.entries[p] = nil
 				end
@@ -2026,13 +920,8 @@ function Bright.Start()
 		Brightness = Lighting.Brightness, ClockTime = Lighting.ClockTime, FogEnd = Lighting.FogEnd,
 		GlobalShadows = Lighting.GlobalShadows, Ambient = Lighting.Ambient, OutdoorAmbient = Lighting.OutdoorAmbient,
 	}
-	local gs = LowGfx.OriginalGlobalShadows()
-	if gs ~= nil then Bright.saved.GlobalShadows = gs end
 	for _, a in ipairs(Lighting:GetChildren()) do
-		if a:IsA("Atmosphere") then
-			local o = LowGfx.orig[a]
-			Bright.atmo[a] = (type(o) == "table" and o.d) or a.Density
-		end
+		if a:IsA("Atmosphere") then Bright.atmo[a] = a.Density end
 	end
 	Loop.Add("Fullbright", function()
 		Lighting.Brightness = 2
@@ -2168,7 +1057,6 @@ local function hoverFx(btn, row, st)
 end
 
 local function ripple(row)
-	if Lite.on then return end
 	local scale = (UI.scaleObj and UI.scaleObj.Scale) or 1
 	local m = UserInputService:GetMouseLocation()
 	local x = math.clamp((m.X - row.AbsolutePosition.X) / scale, 0, row.AbsoluteSize.X / scale)
@@ -2490,8 +1378,6 @@ do
 	local tr = TweenService:Create(topGrad, TweenInfo.new(2.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Offset = Vector2.new(1, 0) })
 	tr:Play()
 	Root:Add(function() tr:Cancel() end)
-	UI.TopTween = tr
-	UI.LiteHooks[#UI.LiteHooks + 1] = function(on) if on then tr:Pause() elseif UI.Open then tr:Play() end end
 end
 
 local function ctrlButton(text, xOff, hoverBg, cb)
@@ -2674,7 +1560,6 @@ local minBtn = ctrlButton("–", -46, Theme.Hover, function() UI.SetOpen(false) 
 
 function UI.SetOpen(open)
 	UI.Open = open
-	if UI.TopTween and not Lite.on then if open then UI.TopTween:Play() else UI.TopTween:Pause() end end
 	if open then
 		window.Visible = true
 		tw(window, 0.35, { GroupTransparency = 0 })
@@ -2701,14 +1586,6 @@ do
 	local pulse2 = TweenService:Create(ringStroke, TweenInfo.new(1.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, -1), { Transparency = 1 })
 	pulse1:Play(); pulse2:Play()
 	Root:Add(function() pulse1:Cancel(); pulse2:Cancel() end)
-	UI.LiteHooks[#UI.LiteHooks + 1] = function(on)
-		if on then
-			pulse1:Pause(); pulse2:Pause()
-			ring.Size = UDim2.fromOffset(44, 44); ringStroke.Transparency = 0
-		else
-			pulse1:Play(); pulse2:Play()
-		end
-	end
 	local b = create("TextButton", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(1, 1), BackgroundColor3 = Theme.Accent,
 		Text = "J", Font = FONT.Black, TextSize = 22, TextColor3 = Theme.Bg, AutoButtonColor = false, Parent = floatBtn }, { pill(), create("UIStroke", { Color = Theme.Bg, Thickness = 2 }) })
 	local bubble = create("Frame", {
@@ -2760,7 +1637,6 @@ local statLabels = home:Stats({ "FPS", "Ping", "Players", "Uptime" })
 do
 	local t0, frames, acc = os.clock(), 0, 0
 	Loop.Add("HomeStats", function(dt)
-		if not UI.Open then frames, acc = 0, 0; return end
 		frames += 1; acc += dt
 		if acc < 0.5 then return end
 		statLabels.FPS.Text = tostring(math.floor(frames / acc + 0.5))
@@ -2789,14 +1665,6 @@ player:Toggle { Name = "Custom JumpPower", Desc = "Off restores 50", Callback = 
 player:Slider { Name = "JumpPower", Min = 0, Max = 300, Default = 50, Callback = function(v) Move.Jump.value = v end }
 player:Toggle { Name = "Infinite Jump", Callback = function(v) Move.SetInfJump(v) end }
 player:Toggle { Name = "Noclip", Desc = "Walk through walls", Callback = function(v) Noclip.Set("User", v) end }
-player:Toggle { Name = "Wall Walk", Desc = "Walk on walls and ceilings with normal animations; Space jumps off", Callback = function(v)
-	WallWalk.Set(v)
-	if v then Notify("Wall Walk", "Enabled, walk into a wall.", 2.5) end
-end }
-player:Toggle { Name = "Air / Water Walk", Desc = "Walk on thin air or water; E raises, Q lowers", Callback = function(v)
-	AirWalk.Set(v)
-	if v then Notify("Air / Water Walk", "Enabled. E up, Q down.", 2.5) end
-end }
 player:Toggle { Name = "Fly", Desc = "Move with your normal controls, Space up, Shift/Ctrl down", Callback = function(v) Move.SetFly(v) end }
 player:Slider { Name = "Fly Speed", Min = 10, Max = 250, Default = 60, Callback = function(v) Move.Fly.speed = v end }
 player:Section("Character")
@@ -2834,16 +1702,6 @@ addPartToggle("hole", "Black Hole", "Parts swirl around a point in front of you"
 addPartToggle("bring", "Bring Parts", "Stacks parts in front of you")
 troll:Slider { Name = "Radius / Distance", Min = 5, Max = 120, Default = 25, Suffix = " st", Callback = function(v) PartEngine.radius = v end }
 troll:Slider { Name = "Orbit Speed", Min = 1, Max = 15, Default = 3, Callback = function(v) PartEngine.speed = v end }
-troll:Section("Shape Parts")
-addPartToggle("shape", "Shape Parts", "Loose parts form the chosen shape in front of and above you")
-troll:Dropdown { Name = "Shape", Options = PartEngine.shape.options, Default = PartEngine.shape.choice, Callback = function(v)
-	PartEngine.shape.choice = v
-	PartEngine.shape.dirty = true
-end }
-troll:Slider { Name = "Shape Max Size", Min = 6, Max = 60, Default = 24, Suffix = " st", Callback = function(v)
-	PartEngine.shape.maxSize = v
-	PartEngine.shape.dirty = true
-end }
 troll:Section("Fling")
 local flingToggles = {}
 local targetDrop
@@ -2944,24 +1802,6 @@ settings:Keybind { Name = "Toggle menu key", Default = CONFIG.MenuKey, Callback 
 settings:Toggle { Name = "Notifications", Default = true, Callback = function(v) UI.NotificationsEnabled = v end }
 settings:Slider { Name = "UI Scale", Min = 0.7, Max = 1.3, Step = 0.05, Default = 1, Callback = function(v) UI.ScaleMul = v; UI.Rescale() end }
 settings:Button { Name = "Reset window size", Desc = "Back to the default size and position", Callback = function() UI.SetSize(WIN_W, WIN_H) end }
-settings:Section("Performance")
-settings:Toggle { Name = "Low Graphic (Potato)", Desc = "Particles, lights, bloom, shadows off; lowest quality", Callback = function(v)
-	if v then LowGfx.Start()
-	else LowGfx.Stop(); Notify("Low Graphic", "Disabled, original settings restored.", 2.5) end
-end }
-local render3dToggle
-render3dToggle = settings:Toggle { Name = "Disable 3D Render (AFK)", Desc = "Blank screen, UI stays; use while AFK", Callback = function(v)
-	if Render3D.Set(v) then
-		Notify("3D Render", v and "Disabled (AFK mode)." or "Enabled again.", 2.5)
-	else
-		if render3dToggle then render3dToggle:Set(false, true) end
-		Notify("3D Render", "Not supported by this client.", 3, "error")
-	end
-end }
-settings:Slider { Name = "AFK FPS Cap (3D off)", Min = 5, Max = 60, Default = 20, Suffix = " fps", Callback = function(v)
-	Render3D.fps = v
-	Render3D.ApplyCap()
-end }
 settings:Section("Script")
 settings:Button { Name = "Rejoin server", Callback = function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end }
 settings:Button { Name = "Unload JestHUB", Desc = "Stops every feature and removes the UI", Callback = function() if env.JestHUB_Unload then env.JestHUB_Unload() end end }
@@ -2984,13 +1824,9 @@ env.JestHUB_Unload = function()
 	pcall(Move.SetJump, false)
 	pcall(Move.SetInfJump, false)
 	pcall(Move.SetNoFall, false)
-	pcall(WallWalk.Set, false)
-	pcall(AirWalk.Set, false)
 	pcall(ESP.Stop)
 	pcall(Bright.Stop)
 	pcall(Fov.Set, false)
-	pcall(Render3D.Set, false)
-	pcall(LowGfx.Stop, true)
 	pcall(Noclip.Set, "User", false)
 	pcall(AntiAfk.Set, "User", false)
 	-- Put animations back before the UI goes away.
