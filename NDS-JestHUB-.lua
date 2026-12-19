@@ -1031,17 +1031,15 @@ function AirWalk.Set(on)
 	end
 end
 
--- Wall walk: BodyVelocity/BodyGyro drive the movement (like Fly) while the "up" direction follows the surface.
+-- Wall walk: PlatformStand + BodyVelocity/BodyGyro (same building blocks as Fly), with the "up" direction following the surface.
 local WallWalk = {
 	on = false, bv = nil, bg = nil, jumpConn = nil, params = nil, filterT = 0,
 	normal = Vector3.yAxis, attached = false, detachUntil = 0, look = nil,
-	hum = nil, savedStates = {}, savedAuto = true, anim = {},
+	hum = nil, anim = {},
 }
 
--- The Humanoid stays active (no PlatformStand) so the character keeps its normal look; Animate is paused and
--- the idle / run / fall animations it uses (so custom packs from the Animation tab are respected) are played here instead.
-local WALL_STATES = { Enum.HumanoidStateType.Freefall, Enum.HumanoidStateType.FallingDown, Enum.HumanoidStateType.Ragdoll, Enum.HumanoidStateType.Jumping }
-
+-- PlatformStand keeps movement stable (as in Fly) but stops the Animate script, so Animate is paused and the idle / run / fall
+-- animations it uses (custom packs from the Animation tab included) are played from the Animator here instead.
 function WallWalk.StopAnim(skipAnimate)
 	local A = WallWalk.anim
 	for _, key in ipairs({ "idle", "move", "air" }) do
@@ -1082,13 +1080,6 @@ function WallWalk.Setup(hum)
 	if WallWalk.hum == hum then return end
 	WallWalk.Teardown()
 	WallWalk.hum = hum
-	WallWalk.savedStates = {}
-	for _, st in ipairs(WALL_STATES) do
-		WallWalk.savedStates[st] = hum:GetStateEnabled(st)
-		pcall(function() hum:SetStateEnabled(st, false) end)
-	end
-	WallWalk.savedAuto = hum.AutoRotate
-	hum.AutoRotate = false
 	wallSetupAnim(hum)
 end
 
@@ -1096,13 +1087,7 @@ function WallWalk.Teardown()
 	local hum = WallWalk.hum
 	WallWalk.hum = nil
 	WallWalk.StopAnim(false)
-	if hum and hum.Parent then
-		for st, was in pairs(WallWalk.savedStates) do
-			if was ~= false then pcall(function() hum:SetStateEnabled(st, true) end) end
-		end
-		hum.AutoRotate = WallWalk.savedAuto
-	end
-	WallWalk.savedStates = {}
+	if hum and hum.Parent and not Loop.fns["Fly"] then hum.PlatformStand = false end
 end
 
 function WallWalk.UpdateAnim(speed, attached)
@@ -1154,6 +1139,7 @@ function WallWalk.Step(dt)
 		W.bg = create("BodyGyro", { MaxTorque = Vector3.new(1, 1, 1) * 1e9, P = 9e4, CFrame = root.CFrame, Parent = root })
 	end
 	WallWalk.Setup(hum)
+	hum.PlatformStand = true
 
 	local pos = root.Position
 	local hover = footOffset(hum, root) - 0.2
@@ -1174,13 +1160,12 @@ function WallWalk.Step(dt)
 	local inLen = math.sqrt(fi * fi + ri * ri)
 	if inLen > 0.001 then fi, ri = fi / inLen * mag, ri / inLen * mag else fi, ri = 0, 0 end
 
-	-- Camera forward projected onto the surface; looking straight into the wall uses the camera's up instead.
-	local cl = cam.CFrame.LookVector
-	local f = cl - n * cl:Dot(n)
-	if f.Magnitude < 0.25 then
-		local cu = cam.CFrame.UpVector
-		f = cu - n * cu:Dot(n)
-	end
+	-- "Forward" follows the screen: the camera's look direction projected onto the surface, blended with the camera's up
+	-- direction depending on how much the camera looks into / away from the surface. On a wall seen head-on, W goes up it;
+	-- on flat ground this reduces to the usual camera-relative forward.
+	local cl, cu = cam.CFrame.LookVector, cam.CFrame.UpVector
+	local into = cl:Dot(n)
+	local f = (cl - n * into) - (cu - n * cu:Dot(n)) * into
 	if f.Magnitude < 0.01 then f = n:Cross(Vector3.xAxis) end
 	if f.Magnitude < 0.01 then f = n:Cross(Vector3.zAxis) end
 	f = f.Unit
@@ -1237,7 +1222,11 @@ function WallWalk.Step(dt)
 	lk = lk - n * lk:Dot(n)
 	if lk.Magnitude < 0.01 then lk = f end
 	local back = -lk.Unit
-	W.bg.CFrame = CFrame.fromMatrix(pos, n:Cross(back), n, back)
+	-- Turn smoothly instead of snapping, like a normal humanoid.
+	local target = CFrame.fromMatrix(pos, n:Cross(back), n, back)
+	W.cf = W.cf or target
+	W.cf = W.cf:Lerp(target, 1 - math.exp(-14 * dt))
+	W.bg.CFrame = CFrame.new(pos) * W.cf.Rotation
 	WallWalk.UpdateAnim(moving and move.Magnitude or 0, W.attached)
 end
 
@@ -1262,7 +1251,7 @@ function WallWalk.Set(on)
 		WallWalk.params.FilterType = Enum.RaycastFilterType.Exclude
 		WallWalk.params.IgnoreWater = true
 		WallWalk.params.RespectCanCollide = true
-		WallWalk.normal, WallWalk.attached, WallWalk.look, WallWalk.filterT = Vector3.yAxis, false, nil, 0
+		WallWalk.normal, WallWalk.attached, WallWalk.look, WallWalk.filterT, WallWalk.cf = Vector3.yAxis, false, nil, 0, nil
 		Loop.Add("WallWalk", WallWalk.Step)
 		WallWalk.jumpConn = UserInputService.JumpRequest:Connect(WallWalk.Jump)
 	else
