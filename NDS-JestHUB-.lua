@@ -1175,24 +1175,42 @@ function WallWalk.Step(dt)
 	local moveDir = moving and move.Unit or nil
 
 	local vel = Vector3.zero
-	if W.attached then
+	if W.attached and W.trans then
+		-- Rounding a corner: glide to the point on the new surface instead of falling off the old one.
+		local t = W.trans
+		local d = t.target - pos
+		n = t.normal
+		if d.Magnitude < 0.6 or now > t.untilT then W.trans = nil end
+		W.bv.MaxForce = Vector3.new(1, 1, 1) * 1e9
+		W.bv.Velocity = d.Magnitude > 0.01 and d.Unit * math.min(d.Magnitude * 12, 60) or Vector3.zero
+	elseif W.attached then
 		local hit = wallProbe(pos, -n * (hover + 3))
+		local dir = moveDir or W.lastMove
+		local rounded = false
 		if moveDir then
 			-- Inner corner: a surface in front of us becomes the new floor.
 			local ahead = wallProbe(pos, moveDir * (hover + 1.5))
 			if ahead and ahead.Normal:Dot(n) < 0.7 then
 				n = ahead.Normal
 				hit = wallProbe(pos, -n * (hover + 3))
-			elseif not hit then
-				-- Outer corner: the ground ended, look back under the edge for the surface it turns into.
-				local c = wallProbe(pos + moveDir * hover * 1.2 - n * hover * 1.2, -moveDir * hover * 2.4)
-				if c and c.Normal:Dot(n) < 0.7 then
-					n = c.Normal
-					hit = wallProbe(pos, -n * (hover + 3))
-				end
 			end
 		end
-		if hit then
+		if not hit and dir then
+			-- Outer corner (edge of the wall / top of a block): start above the edge, inside the old surface's footprint,
+			-- and cast back toward where we came from to land on the face the edge turns into.
+			local len = hover * 2.4 + move.Magnitude * dt * 2
+			local c = wallProbe(pos + dir * hover * 1.2 - n * (hover + 0.5), -dir * len)
+			if c and c.Normal:Dot(n) < 0.7 then
+				W.trans = { target = c.Position + c.Normal * hover, normal = c.Normal, untilT = now + 0.4 }
+				n = c.Normal
+				rounded = true
+				W.bv.MaxForce = Vector3.new(1, 1, 1) * 1e9
+				W.bv.Velocity = Vector3.zero
+			end
+		end
+		if rounded then
+			-- handled above
+		elseif hit then
 			if hit.Normal:Dot(n) > 0.7 then n = n:Lerp(hit.Normal, 0.3).Unit end
 			local dist = (hit.Position - pos):Dot(-n)
 			vel = move + (-n) * math.clamp((dist - hover) * 12, -40, 40)
@@ -1217,7 +1235,7 @@ function WallWalk.Step(dt)
 	W.normal = n
 
 	-- Orientation: up = surface normal, facing the walking direction (or the last one).
-	if moveDir then W.look = moveDir end
+	if moveDir then W.look = moveDir; W.lastMove = moveDir end
 	local lk = W.look or f
 	lk = lk - n * lk:Dot(n)
 	if lk.Magnitude < 0.01 then lk = f end
@@ -1236,7 +1254,7 @@ function WallWalk.Jump()
 	local root, hum = getRoot(), getHum()
 	if not (root and hum) then return end
 	local jp = hum.UseJumpPower and hum.JumpPower or math.sqrt(2 * Workspace.Gravity * hum.JumpHeight)
-	W.attached = false
+	W.attached, W.trans = false, nil
 	W.detachUntil = os.clock() + 0.3
 	if W.bv then W.bv.MaxForce = Vector3.zero end
 	root.AssemblyLinearVelocity = root.AssemblyLinearVelocity + W.normal * jp
@@ -1252,6 +1270,7 @@ function WallWalk.Set(on)
 		WallWalk.params.IgnoreWater = true
 		WallWalk.params.RespectCanCollide = true
 		WallWalk.normal, WallWalk.attached, WallWalk.look, WallWalk.filterT, WallWalk.cf = Vector3.yAxis, false, nil, 0, nil
+		WallWalk.trans, WallWalk.lastMove = nil, nil
 		Loop.Add("WallWalk", WallWalk.Step)
 		WallWalk.jumpConn = UserInputService.JumpRequest:Connect(WallWalk.Jump)
 	else
