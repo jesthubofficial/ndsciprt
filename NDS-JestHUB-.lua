@@ -1577,11 +1577,7 @@ end
 
 -- Performance: Disable 3D Render (AFK) and Low Graphic ---------------------
 -- Everything here is client-side. Every change is recorded first and undone when the toggle goes off or the script unloads.
-local Render3D = { on = false, fps = 20, prevCap = nil }
-
-function Render3D.ApplyCap()
-	if Render3D.on and setfpscap then pcall(setfpscap, Render3D.fps) end
-end
+local Render3D = { on = false }
 
 -- Returns true when the requested state is active afterwards.
 function Render3D.Set(on)
@@ -1590,19 +1586,10 @@ function Render3D.Set(on)
 	if on then
 		if not pcall(function() RunService:Set3dRenderingEnabled(false) end) then return false end
 		Render3D.on = true
-		-- The FPS cap is only touched when the executor provides setfpscap. Without getfpscap the old cap is unknown: 0 (no cap) is restored.
-		if setfpscap then
-			local okGet, cur = false, nil
-			if getfpscap then okGet, cur = pcall(getfpscap) end
-			Render3D.prevCap = (okGet and tonumber(cur)) or 0
-			pcall(setfpscap, Render3D.fps)
-		end
 		UI.SetLite("Render3D", true)
 	else
 		Render3D.on = false
 		pcall(function() RunService:Set3dRenderingEnabled(true) end)
-		if setfpscap and Render3D.prevCap then pcall(setfpscap, Render3D.prevCap) end
-		Render3D.prevCap = nil
 		UI.SetLite("Render3D", false)
 	end
 	return true
@@ -1612,25 +1599,48 @@ local LG_OFF_PROP = { -- class -> property that must be false to switch the effe
 	Fire = "Enabled", Smoke = "Enabled", Sparkles = "Enabled", Trail = "Enabled", Beam = "Enabled", Clouds = "Enabled",
 	PointLight = "Enabled", SpotLight = "Enabled", SurfaceLight = "Enabled",
 	Explosion = "Visible", ForceField = "Visible",
+	Highlight = "Enabled", BillboardGui = "Enabled", SurfaceGui = "Enabled",
 }
+-- Classes JestHUB itself creates inside the world (ESP): instances whose name starts with "Jest" are never touched.
+local LG_OWN_CHECK = { Highlight = true, BillboardGui = true }
 local LG_POST = {
 	BloomEffect = true, BlurEffect = true, ColorCorrectionEffect = true, DepthOfFieldEffect = true,
 	SunRaysEffect = true, ColorGradingEffect = true,
 }
+-- class -> properties that hold a texture / image id. They are cleared (freeing the image) and put back on undo.
+-- This covers avatars (face decals, Shirt / Pants / ShirtGraphic, accessory mesh textures, PBR maps) and the whole map.
+local LG_TEX = {
+	Decal = { "Texture" }, Texture = { "Texture" },
+	Shirt = { "ShirtTemplate" }, Pants = { "PantsTemplate" }, ShirtGraphic = { "Graphic" },
+	CharacterMesh = { "BaseTextureId", "OverlayTextureId" },
+	SpecialMesh = { "TextureId" },
+	MeshPart = { "TextureID" },
+	SurfaceAppearance = { "ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap" },
+	Sky = { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp", "MoonTextureId", "SunTextureId" },
+}
+local LG_TEX_KEY = {} -- "Class.Property" strings, built once (used as keys for unsupported-property reports)
+for cn, props in pairs(LG_TEX) do
+	local keys = {}
+	for i, name in ipairs(props) do keys[i] = cn .. "." .. name end
+	LG_TEX_KEY[cn] = keys
+end
 local LG_ZERO_RANGE = NumberRange.new(0, 0)
 local LG_ZERO_SIZE = NumberSequence.new(0)
 local LG_PERFORMANCE = Enum.RenderFidelity.Performance
 local LG_NO_NAMES = Enum.HumanoidDisplayDistanceType.None
-local LG_BUDGET = 0.003        -- seconds of work per frame spent applying / restoring
+local LG_BUDGET = 0.003        -- seconds of work per frame spent on the queue / restoring
+local LG_BUDGET_BULK = 0.005   -- same, while a big backlog (first scan, huge spawns) is being worked off
+local LG_SYNC_BUDGET = 0.004   -- seconds per frame in which new instances are handled the moment they appear
 local LG_ENFORCE_PER_FRAME = 150
 local LG_QUEUE_MAX = 60000
 
 local LowGfx = {
-	on = false, jan = nil, dropped = false, pushed = 0, sweepT = 0,
+	on = false, jan = nil, dropped = false, pushed = 0, sweepT = 0, syncUsed = 0, failed = {},
 	queue = {}, qHead = 1, qTail = 0,
 	track = {}, tracked = setmetatable({}, WEAK_K), cursor = 1,
 	-- Originals live in weak tables: a destroyed instance never keeps data alive.
 	orig = setmetatable({}, WEAK_K),      -- instance -> what is needed to undo the change
+	texOrig = setmetatable({}, WEAK_K),   -- instance -> { property = original texture id }
 	partState = setmetatable({}, WEAK_K), -- BasePart -> CastShadow (1 bit) + RenderFidelity value * 2
 	partRefl = setmetatable({}, WEAK_K),  -- BasePart -> original Reflectance (only stored when it was not 0)
 	acc = setmetatable({}, WEAK_K),       -- accessory handles hidden for other players
@@ -1643,8 +1653,12 @@ function LowGfx.OriginalGlobalShadows()
 	return nil
 end
 
+-- Static helpers so reading / writing a property does not allocate a closure per call.
+local function lgIndex(obj, name) return obj[name] end
+local function lgAssign(obj, name, value) obj[name] = value end
+
 local function lgGet(obj, name)
-	local ok, v = pcall(function() return obj[name] end)
+	local ok, v = pcall(lgIndex, obj, name)
 	if ok then return true, v end
 	if gethiddenproperty then
 		local ok2, v2 = pcall(gethiddenproperty, obj, name)
@@ -1654,12 +1668,26 @@ local function lgGet(obj, name)
 end
 
 local function lgPut(obj, name, value)
-	if pcall(function() obj[name] = value end) then return true end
+	if pcall(lgAssign, obj, name, value) then return true end
 	if sethiddenproperty and pcall(sethiddenproperty, obj, name, value) then return true end
 	return false
 end
 
+-- A property that cannot be read or written on this client is reported once and skipped from then on.
+local function lgFail(key)
+	local LG = LowGfx
+	if not LG.failed[key] then
+		LG.failed[key] = true
+		warn("[JestHUB] Low Graphic: cannot change " .. key .. " on this client/executor, skipped")
+	end
+end
+
 local RobloxSettings = settings -- the Settings tab below uses the local name `settings`
+
+local function lgEnum(enumName, itemName)
+	local ok, v = pcall(function() return Enum[enumName][itemName] end)
+	return ok and v or nil
+end
 
 local function lgTargets()
 	local list = {
@@ -1674,8 +1702,15 @@ local function lgTargets()
 		list[#list + 1] = { "Terrain.WaterReflectance", terrain, "WaterReflectance", 0 }
 		list[#list + 1] = { "Terrain.Decoration", terrain, "Decoration", false }
 	end
+	local okM, matService = pcall(function() return game:GetService("MaterialService") end)
+	if okM and matService then list[#list + 1] = { "MaterialService.Use2022Materials", matService, "Use2022Materials", false } end
 	local okR, rs = pcall(function() return RobloxSettings().Rendering end)
-	if okR and rs then list[#list + 1] = { "Rendering.QualityLevel", rs, "QualityLevel", Enum.QualityLevel.Level01 } end
+	if okR and rs then
+		local q = lgEnum("QualityLevel", "Level01")
+		if q then list[#list + 1] = { "Rendering.QualityLevel", rs, "QualityLevel", q } end
+		local lod = lgEnum("MeshPartDetailLevel", "Level04")
+		if lod then list[#list + 1] = { "Rendering.MeshPartDetailLevel", rs, "MeshPartDetailLevel", lod } end
+	end
 	return list
 end
 
@@ -1707,6 +1742,33 @@ local function lgTrack(inst)
 	end
 end
 
+-- Clears every texture property of the instance that is not empty yet and remembers the original value.
+-- Used both on first contact and when re-checking (a game that sets a texture again just gets it cleared again,
+-- and the newest value is what an undo restores). Returns true when the instance has recorded originals.
+local function lgTexApply(inst, cn)
+	local LG = LowGfx
+	local props, keys = LG_TEX[cn], LG_TEX_KEY[cn]
+	local rec = LG.texOrig[inst]
+	for i = 1, #props do
+		local key = keys[i]
+		if not LG.failed[key] then
+			local name = props[i]
+			local ok, cur = lgGet(inst, name)
+			if not ok then
+				lgFail(key)
+			elseif cur ~= nil and cur ~= "" and cur ~= 0 then
+				if lgPut(inst, name, type(cur) == "number" and 0 or "") then
+					if not rec then rec = {}; LG.texOrig[inst] = rec end
+					rec[name] = cur
+				else
+					lgFail(key)
+				end
+			end
+		end
+	end
+	return rec ~= nil
+end
+
 local function lgPart(inst, cn)
 	local LG = LowGfx
 	if cn == "Terrain" then return end
@@ -1719,6 +1781,7 @@ local function lgPart(inst, cn)
 		if hasFidelity and inst.RenderFidelity ~= LG_PERFORMANCE then inst.RenderFidelity = LG_PERFORMANCE end
 		local r = inst.Reflectance
 		if r ~= 0 then LG.partRefl[inst] = r; inst.Reflectance = 0 end
+		if cn == "MeshPart" and lgTexApply(inst, cn) then lgTrack(inst) end
 	end
 	-- Accessories of other players are not drawn (client-only transparency, no collision or physics change).
 	local par = inst.Parent
@@ -1733,6 +1796,7 @@ local function lgApply(inst)
 	local cn = inst.ClassName
 	local prop = LG_OFF_PROP[cn]
 	if prop then
+		if LG_OWN_CHECK[cn] and string.sub(inst.Name, 1, 4) == "Jest" then return end
 		if inst[prop] then LG.orig[inst] = true; inst[prop] = false end
 		lgTrack(inst)
 	elseif cn == "ParticleEmitter" then
@@ -1742,9 +1806,6 @@ local function lgApply(inst)
 		-- Emit() ignores Enabled, so lifetime and size are zeroed as well.
 		inst.Enabled = false; inst.Rate = 0; inst.Lifetime = LG_ZERO_RANGE; inst.Size = LG_ZERO_SIZE
 		lgTrack(inst)
-	elseif cn == "Decal" or cn == "Texture" then
-		local t = inst.Transparency
-		if t < 1 then LG.orig[inst] = t; inst.Transparency = 1 end
 	elseif cn == "Humanoid" then
 		if LG.orig[inst] == nil then LG.orig[inst] = inst.DisplayDistanceType end
 		inst.DisplayDistanceType = LG_NO_NAMES
@@ -1755,15 +1816,19 @@ local function lgApply(inst)
 	elseif cn == "Sky" then
 		if not LG.orig[inst] then LG.orig[inst] = { s = inst.StarCount, c = inst.CelestialBodiesShown } end
 		inst.StarCount = 0; inst.CelestialBodiesShown = false
+		if lgTexApply(inst, cn) then lgTrack(inst) end
 	elseif LG_POST[cn] then
 		if inst.Enabled then LG.orig[inst] = true; inst.Enabled = false end
 		lgTrack(inst)
+	elseif LG_TEX[cn] and cn ~= "MeshPart" then
+		if lgTexApply(inst, cn) then lgTrack(inst) end
 	elseif inst:IsA("BasePart") then
 		lgPart(inst, cn)
 	end
 end
 
--- Things the game may switch back on (emitters, lights, post effects, atmosphere) are re-checked in slices.
+-- Things the game may switch back on or re-texture (emitters, lights, post effects, atmosphere, textures, clothing)
+-- are re-checked in slices.
 local function lgEnforceOne(inst)
 	local LG = LowGfx
 	local cn = inst.ClassName
@@ -1783,6 +1848,7 @@ local function lgEnforceOne(inst)
 	elseif LG_POST[cn] then
 		if inst.Enabled then LG.orig[inst] = true; inst.Enabled = false end
 	end
+	if LG_TEX[cn] then lgTexApply(inst, cn) end
 end
 
 local function lgEnforce(count)
@@ -1805,9 +1871,19 @@ local function lgEnforce(count)
 	LG.cursor = i
 end
 
+-- Called for every instance that appears in Workspace or Lighting. It is handled right here, before the frame that
+-- would draw it, as long as this frame's sync budget lasts; a burst bigger than that (a disaster spawning thousands of
+-- parts) overflows into the queue, which is worked off on the following frames.
 function LowGfx.Push(inst)
 	local LG = LowGfx
-	-- More new instances than the cap since the last scan (e.g. a huge disaster): stop queueing, one rescan follows when the queue is empty.
+	if not LG.on or not inst.Parent then return end
+	if LG.syncUsed < LG_SYNC_BUDGET then
+		local t0 = os.clock()
+		pcall(lgApply, inst)
+		LG.syncUsed += os.clock() - t0
+		return
+	end
+	-- More new instances than the cap since the last scan: stop queueing, one rescan follows when the queue is empty.
 	if LG.pushed >= LG_QUEUE_MAX then LG.dropped = true; return end
 	LG.pushed += 1
 	local t = LG.qTail + 1
@@ -1822,10 +1898,23 @@ function LowGfx.Rescan()
 	LowGfx.queue, LowGfx.qHead, LowGfx.qTail, LowGfx.dropped, LowGfx.pushed = list, 1, n, false, 0
 end
 
+-- Every avatar that is already in the game is processed completely and immediately (one short hitch when the toggle
+-- goes on), so nobody keeps their clothes / face / accessories while the big scan is still running.
+function LowGfx.ApplyCharacters()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		if char then
+			for _, d in ipairs(char:GetDescendants()) do pcall(lgApply, d) end
+		end
+	end
+end
+
 local function lgStep(dt)
 	local LG = LowGfx
+	LG.syncUsed = 0
 	if LG.qHead <= LG.qTail then
 		local q, head, tail = LG.queue, LG.qHead, LG.qTail
+		local budget = (tail - head > 4000) and LG_BUDGET_BULK or LG_BUDGET
 		local t0, n = os.clock(), 0
 		while head <= tail do
 			local inst = q[head]
@@ -1833,7 +1922,7 @@ local function lgStep(dt)
 			head += 1
 			if inst and inst.Parent then pcall(lgApply, inst) end
 			n += 1
-			if n % 24 == 0 and os.clock() - t0 > LG_BUDGET then break end
+			if n % 24 == 0 and os.clock() - t0 > budget then break end
 		end
 		if head > tail then
 			LG.queue, LG.qHead, LG.qTail, LG.pushed = {}, 1, 0, 0
@@ -1859,8 +1948,6 @@ local function lgRestoreOne(inst)
 				inst[prop] = true
 			elseif cn == "ParticleEmitter" then
 				inst.Lifetime = o.life; inst.Size = o.size; inst.Rate = o.rate; inst.Enabled = o.enabled
-			elseif cn == "Decal" or cn == "Texture" then
-				inst.Transparency = o
 			elseif cn == "Humanoid" then
 				inst.DisplayDistanceType = o
 			elseif cn == "Atmosphere" then
@@ -1870,6 +1957,13 @@ local function lgRestoreOne(inst)
 			elseif LG_POST[cn] then
 				inst.Enabled = true
 			end
+		end
+	end
+	local tex = LG.texOrig[inst]
+	if tex ~= nil then
+		LG.texOrig[inst] = nil
+		if inst.Parent then
+			for name, old in pairs(tex) do lgPut(inst, name, old) end
 		end
 	end
 	local code = LG.partState[inst]
@@ -1916,11 +2010,13 @@ function LowGfx.Start()
 	if LG.on then return end
 	LG.FinishRestore() -- a previous restore must be complete, otherwise recorded originals would be mistaken for applied changes
 	LG.on = true
+	LG.failed, LG.syncUsed = {}, 0
 	local jan = Janitor.new()
 	LG.jan = jan
 	jan:Add(Workspace.DescendantAdded:Connect(LG.Push))
 	jan:Add(Lighting.DescendantAdded:Connect(LG.Push))
 	local total, bad = LG.ApplyGlobals()
+	LG.ApplyCharacters()
 	LG.Rescan()
 	Loop.Add("LowGfx", lgStep)
 	UI.SetLite("LowGfx", true)
@@ -1941,9 +2037,12 @@ function LowGfx.Stop(sync)
 		for _, rec in pairs(LG.globals) do lgPut(rec.obj, rec.name, rec.old) end
 		LG.globals = nil
 	end
-	local list, n = {}, 0
-	for inst in pairs(LG.orig) do n += 1; list[n] = inst end
-	for inst in pairs(LG.partState) do n += 1; list[n] = inst end
+	local list, n, seen = {}, 0, {}
+	for _, map in ipairs({ LG.orig, LG.texOrig, LG.partState }) do
+		for inst in pairs(map) do
+			if not seen[inst] then seen[inst] = true; n += 1; list[n] = inst end
+		end
+	end
 	LG.restoreList, LG.restoreIdx, LG.restoreN = list, 1, n
 	LG.queue, LG.qHead, LG.qTail, LG.dropped, LG.pushed = {}, 1, 0, false, 0
 	LG.track, LG.tracked, LG.cursor = {}, setmetatable({}, WEAK_K), 1
@@ -1986,11 +2085,11 @@ function ESP.Start()
 					if not e or e.char ~= c or not e.hl.Parent then
 						clearEntry(e)
 						local hl = create("Highlight", {
-							FillColor = Theme.Accent, FillTransparency = 0.6, OutlineColor = Color3.new(1, 1, 1),
+							Name = "JestHUB_ESP", FillColor = Theme.Accent, FillTransparency = 0.6, OutlineColor = Color3.new(1, 1, 1),
 							DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, Parent = c,
 						})
 						local bb = create("BillboardGui", {
-							Size = UDim2.fromOffset(160, 26), StudsOffset = Vector3.new(0, 3, 0), AlwaysOnTop = true,
+							Name = "JestHUB_ESP", Size = UDim2.fromOffset(160, 26), StudsOffset = Vector3.new(0, 3, 0), AlwaysOnTop = true,
 							Adornee = head, Parent = head,
 						})
 						local lbl = label { Text = p.DisplayName, Font = FONT.Bold, TextSize = 13, TextColor3 = Theme.Accent,
@@ -2945,7 +3044,7 @@ settings:Toggle { Name = "Notifications", Default = true, Callback = function(v)
 settings:Slider { Name = "UI Scale", Min = 0.7, Max = 1.3, Step = 0.05, Default = 1, Callback = function(v) UI.ScaleMul = v; UI.Rescale() end }
 settings:Button { Name = "Reset window size", Desc = "Back to the default size and position", Callback = function() UI.SetSize(WIN_W, WIN_H) end }
 settings:Section("Performance")
-settings:Toggle { Name = "Low Graphic (Potato)", Desc = "Particles, lights, bloom, shadows off; lowest quality", Callback = function(v)
+settings:Toggle { Name = "Low Graphic (Potato)", Desc = "No effects, shadows or textures (avatars too); lowest quality", Callback = function(v)
 	if v then LowGfx.Start()
 	else LowGfx.Stop(); Notify("Low Graphic", "Disabled, original settings restored.", 2.5) end
 end }
@@ -2957,10 +3056,6 @@ render3dToggle = settings:Toggle { Name = "Disable 3D Render (AFK)", Desc = "Bla
 		if render3dToggle then render3dToggle:Set(false, true) end
 		Notify("3D Render", "Not supported by this client.", 3, "error")
 	end
-end }
-settings:Slider { Name = "AFK FPS Cap (3D off)", Min = 5, Max = 60, Default = 20, Suffix = " fps", Callback = function(v)
-	Render3D.fps = v
-	Render3D.ApplyCap()
 end }
 settings:Section("Script")
 settings:Button { Name = "Rejoin server", Callback = function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end }
